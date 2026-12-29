@@ -1,0 +1,507 @@
+#!/usr/bin/env bash
+# svc — launchctl 友好包装器
+# 安装: 保存为 svc，chmod +x svc，放到 /usr/local/bin 或 ~/bin
+set -euo pipefail
+
+die() { echo "svc: $*" >&2; exit 1; }
+
+usage() {
+cat <<'USAGE'
+svc — launchctl 的简单包装
+
+用法:
+  svc list                列出当前用户域已加载的服务
+  svc status <服务名>     查看状态（state / PID / 退出码）
+  svc on <服务名>         启动并设为开机自启（先 enable 再 bootstrap）
+  svc stop <服务名>       停止并卸载，保留自启设置
+  svc off <服务名>        停止、卸载并禁用自启
+  svc restart <服务名>    重启（未加载时自动 bootstrap）
+  svc log <服务名> [行数] 显示日志（默认 30 行）
+  svc create <label> ...  从命令参数生成 plist
+  svc edit <服务名> ...   编辑现有 plist
+
+<服务名> 可以是 label（如 com.example.foo）或 plist 完整路径，
+支持模糊匹配（唯一时）。
+
+create 选项:
+  --exec <path>           可执行文件路径（必填）
+  --arg <arg>             传给可执行文件的参数，可重复
+  --run-at-load           加载时运行（默认 true）
+  --no-run-at-load        不设置 RunAtLoad
+  --keep-alive            崩溃时自动重启
+  --no-keep-alive         不设置 KeepAlive（默认）
+  --working-dir <dir>     WorkingDirectory
+  --env KEY=VALUE         环境变量，可重复
+  --stdout <path>         StandardOutPath
+  --stderr <path>         StandardErrorPath（未指定时与 stdout 相同）
+  --start-interval <sec>  StartInterval（秒）
+  --calendar "<spec>"     如 "Hour=4 Minute=30" 或 "Weekday=1 Hour=9"
+  --system                写到 /Library/LaunchDaemons（需 sudo）
+  --force                 覆盖已存在的 plist
+  --auto-on               创建后立即启动
+
+edit 选项:
+  --set KEY=VALUE         设置顶层键（自动识别 string/integer/bool）
+  --unset KEY             删除顶层键
+  --no-edit               不打开编辑器，只应用 --set/--unset
+  --restart               编辑后重启服务
+
+默认行为: 打开 $EDITOR 编辑 plist，保存后 plutil -lint 校验，
+校验失败自动恢复备份。
+
+stop 与 off 的区别:
+  stop  → 只 bootout，不 disable；若 plist 有 RunAtLoad 且 enabled，
+          下次登录/重启会自动重新加载。
+  off   → bootout + disable；重启后也不会自动加载，直到手动 svc on。
+USAGE
+}
+
+DIRS=("$HOME/Library/LaunchAgents" "/Library/LaunchAgents" "/Library/LaunchDaemons")
+
+# ---- 工具函数 ----------------------------------------------------------
+
+# 返回码: 0 找到, 1 未找到, 2 多个匹配
+find_plist() {
+  local key="$1" hits hits_n
+
+  [[ -f "$key" ]] && { echo "$key"; return 0; }
+
+  for d in "${DIRS[@]}"; do
+    [[ -f "$d/$key.plist" ]] && { echo "$d/$key.plist"; return 0; }
+  done
+
+  # 转义 glob 特殊字符
+  local esc
+  esc=$(printf '%s' "$key" | sed 's/[][*?]/\\&/g')
+
+  hits=$(find "${DIRS[@]}" -maxdepth 1 -name "*${esc}*.plist" 2>/dev/null || true)
+  hits_n=$(printf '%s\n' "$hits" | grep -c . || true)
+
+  if [[ "$hits_n" -eq 1 ]]; then
+    printf '%s\n' "$hits"
+    return 0
+  elif [[ "$hits_n" -gt 1 ]]; then
+    printf '%s\n' "$hits" >&2
+    echo "svc: 匹配到多个 plist，请用完整 label 或路径:" >&2
+    return 2
+  fi
+  return 1
+}
+
+label_of() {
+  plutil -extract Label raw -o - "$1" 2>/dev/null || basename "$1" .plist
+}
+
+domain_of() {
+  case "$1" in
+    */LaunchDaemons/*) echo "system" ;;
+    *)                 echo "gui/$(id -u)" ;;
+  esac
+}
+
+run_lc() {
+  local plist="$1"; shift
+  case "$plist" in
+    */LaunchDaemons/*) sudo launchctl "$@" ;;
+    *)                 launchctl "$@" ;;
+  esac
+}
+
+run_tail() {
+  local plist="$1"; shift
+  case "$plist" in
+    */LaunchDaemons/*) sudo tail "$@" ;;
+    *)                 tail "$@" ;;
+  esac
+}
+
+resolve_plist() {
+  local key="$1" rc=0 plist
+  plist=$(find_plist "$key") || rc=$?
+  case "$rc" in
+    0) echo "$plist" ;;
+    1) die "找不到服务: $key" ;;
+    2) exit 1 ;;
+    *) die "查找服务时出错: $key" ;;
+  esac
+}
+
+# bootout 公共逻辑；未加载时幂等返回 0
+bootout_service() {
+  local plist="$1" dom="$2" lab="$3"
+  if run_lc "$plist" bootout "$dom/$lab" 2>/dev/null \
+     || run_lc "$plist" bootout "$dom" "$plist" 2>/dev/null; then
+    return 0
+  fi
+  if run_lc "$plist" print "$dom/$lab" >/dev/null 2>&1; then
+    return 1
+  fi
+  return 0
+}
+
+# 设置 plist 顶层键，自动识别 scalar 类型
+plist_set_key() {
+  local plist="$1" key="$2" val="$3" use_sudo="${4:-false}"
+  local -a cmd
+  if [[ "$use_sudo" == "true" ]]; then
+    cmd=(sudo plutil)
+  else
+    cmd=(plutil)
+  fi
+
+  # 删除旧值（不存在时忽略）
+  "${cmd[@]}" -remove "$key" "$plist" 2>/dev/null || true
+
+  case "$val" in
+    true|false)
+      "${cmd[@]}" -insert "$key" -bool "$val" "$plist"
+      ;;
+    *)
+      if [[ "$val" =~ ^-?[0-9]+$ ]]; then
+        "${cmd[@]}" -insert "$key" -integer "$val" "$plist"
+      else
+        "${cmd[@]}" -insert "$key" -string "$val" "$plist"
+      fi
+      ;;
+  esac
+}
+
+# ---- 主命令 ------------------------------------------------------------
+
+cmd="${1:-}"
+
+case "$cmd" in
+
+  list)
+    launchctl list | awk 'NR==1{print; next} {print | "sort"}'
+    ;;
+
+  status)
+    svc="${2:-}"
+    [[ -n "$svc" ]] || { usage; exit 1; }
+    plist=$(resolve_plist "$svc")
+    dom=$(domain_of "$plist")
+    lab=$(label_of "$plist")
+    run_lc "$plist" print "$dom/$lab" 2>/dev/null \
+      | grep -E 'state|pid|last exit|runs =' || echo "(未加载)"
+    ;;
+
+  on)
+    svc="${2:-}"
+    [[ -n "$svc" ]] || { usage; exit 1; }
+    plist=$(resolve_plist "$svc")
+    dom=$(domain_of "$plist"); lab=$(label_of "$plist")
+    run_lc "$plist" enable "$dom/$lab" 2>/dev/null || true
+    if run_lc "$plist" bootstrap "$dom" "$plist" 2>/dev/null; then
+      echo "✓ 已启动并启用: $lab"
+    else
+      if run_lc "$plist" kickstart -k "$dom/$lab" 2>/dev/null; then
+        echo "✓ 已重启: $lab"
+      else
+        die "启动失败: $lab（可先 svc off 再 svc on）"
+      fi
+    fi
+    ;;
+
+  stop)
+    svc="${2:-}"
+    [[ -n "$svc" ]] || { usage; exit 1; }
+    plist=$(resolve_plist "$svc")
+    dom=$(domain_of "$plist"); lab=$(label_of "$plist")
+    bootout_service "$plist" "$dom" "$lab" \
+      || die "停止失败: $lab（服务仍在加载状态）"
+    echo "✓ 已停止（自启设置保持）: $lab"
+    ;;
+
+  off)
+    svc="${2:-}"
+    [[ -n "$svc" ]] || { usage; exit 1; }
+    plist=$(resolve_plist "$svc")
+    dom=$(domain_of "$plist"); lab=$(label_of "$plist")
+    bootout_service "$plist" "$dom" "$lab" \
+      || die "卸载失败: $lab（服务仍在加载状态）"
+    run_lc "$plist" disable "$dom/$lab" 2>/dev/null || true
+    echo "✓ 已停止、卸载并禁用自启: $lab"
+    ;;
+
+  restart)
+    svc="${2:-}"
+    [[ -n "$svc" ]] || { usage; exit 1; }
+    plist=$(resolve_plist "$svc")
+    dom=$(domain_of "$plist"); lab=$(label_of "$plist")
+    if run_lc "$plist" kickstart -k "$dom/$lab" 2>/dev/null; then
+      echo "✓ 已重启: $lab"
+    else
+      if run_lc "$plist" bootstrap "$dom" "$plist" 2>/dev/null; then
+        echo "✓ 未加载，已启动: $lab"
+      else
+        die "重启失败: $lab（可先 svc off 再 svc on）"
+      fi
+    fi
+    ;;
+
+  log)
+    svc="${2:-}"
+    [[ -n "$svc" ]] || { usage; exit 1; }
+    n="${3:-30}"
+    [[ "$n" =~ ^[0-9]+$ ]] || die "行数必须是数字: $n"
+    plist=$(resolve_plist "$svc")
+    out=$(plutil -extract StandardOutPath raw -o - "$plist" 2>/dev/null || true)
+    err=$(plutil -extract StandardErrorPath raw -o - "$plist" 2>/dev/null || true)
+    lab=$(label_of "$plist")
+    if [[ -n "$out" && -f "$out" ]]; then
+      run_tail "$plist" -n "$n" "$out"
+    elif [[ -n "$err" && -f "$err" ]]; then
+      run_tail "$plist" -n "$n" "$err"
+    else
+      echo "(plist 未定义日志路径或文件不存在)"
+      echo "可尝试: log show --last 5m --predicate 'subsystem == \"$lab\"'"
+      echo "    或: log show --last 5m --predicate 'eventMessage CONTAINS \"$lab\"'"
+    fi
+    ;;
+
+  create)
+    label="${2:-}"
+    [[ -n "$label" ]] || { usage; exit 1; }
+    shift 2
+
+    exec_path=""
+    args=()
+    env_vars=()
+    calendars=()
+    run_at_load=true
+    keep_alive=false
+    working_dir=""
+    stdout_path=""
+    stderr_path=""
+    start_interval=""
+    is_system=false
+    force=false
+    auto_on=false
+
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --exec)          exec_path="$2"; shift 2 ;;
+        --arg)           args+=("$2"); shift 2 ;;
+        --env)           env_vars+=("$2"); shift 2 ;;
+        --working-dir)   working_dir="$2"; shift 2 ;;
+        --stdout)        stdout_path="$2"; shift 2 ;;
+        --stderr)        stderr_path="$2"; shift 2 ;;
+        --start-interval) start_interval="$2"; shift 2 ;;
+        --calendar)      calendars+=("$2"); shift 2 ;;
+        --run-at-load)   run_at_load=true; shift ;;
+        --no-run-at-load) run_at_load=false; shift ;;
+        --keep-alive)    keep_alive=true; shift ;;
+        --no-keep-alive) keep_alive=false; shift ;;
+        --system)        is_system=true; shift ;;
+        --force)         force=true; shift ;;
+        --auto-on)       auto_on=true; shift ;;
+        --)              shift; break ;;
+        -*)              die "未知选项: $1" ;;
+        *)               die "多余的参数: $1" ;;
+      esac
+    done
+
+    [[ -n "$exec_path" ]] || die "缺少 --exec 参数"
+    [[ -e "$exec_path" ]] || die "可执行文件不存在: $exec_path"
+    [[ -x "$exec_path" ]] || echo "警告: $exec_path 没有执行权限，launchd 启动时可能失败" >&2
+    [[ "$label" =~ ^[A-Za-z0-9._-]+$ ]] || die "label 只能包含字母、数字、点、下划线、连字符: $label"
+    if [[ -n "$start_interval" ]]; then
+      [[ "$start_interval" =~ ^[0-9]+$ ]] || die "StartInterval 必须是数字"
+    fi
+
+    # 只传 stdout 没传 stderr 时合并，避免错误输出丢失
+    if [[ -n "$stdout_path" && -z "$stderr_path" ]]; then
+      stderr_path="$stdout_path"
+    fi
+
+    if $is_system; then
+      target_dir="/Library/LaunchDaemons"
+    else
+      target_dir="$HOME/Library/LaunchAgents"
+    fi
+    target="$target_dir/$label.plist"
+
+    if [[ -f "$target" ]] && ! $force; then
+      die "已存在: $target（用 --force 覆盖）"
+    fi
+
+    # 临时文件，EXIT 时清理
+    safe_label="${label//[^A-Za-z0-9._-]/_}"
+    tmp=$(mktemp -t "svc-${safe_label}")
+    trap 'rm -f "$tmp"' EXIT
+
+    # 逐键构造：plutil 自动处理 XML 转义
+    plutil -create xml1 -o "$tmp"
+    plutil -insert Label -string "$label" "$tmp"
+    plutil -insert ProgramArguments -array "$tmp"
+    plutil -insert "ProgramArguments.0" -string "$exec_path" "$tmp"
+
+    idx=1
+    if [[ ${#args[@]} -gt 0 ]]; then
+      for a in "${args[@]}"; do
+        plutil -insert "ProgramArguments.$idx" -string "$a" "$tmp"
+        idx=$((idx + 1))
+      done
+    fi
+
+    [[ "$run_at_load" == "true" ]] && plutil -insert RunAtLoad -bool true "$tmp"
+    [[ "$keep_alive" == "true" ]] && plutil -insert KeepAlive -bool true "$tmp"
+    [[ -n "$working_dir" ]] && plutil -insert WorkingDirectory -string "$working_dir" "$tmp"
+    [[ -n "$stdout_path" ]] && plutil -insert StandardOutPath -string "$stdout_path" "$tmp"
+    [[ -n "$stderr_path" ]] && plutil -insert StandardErrorPath -string "$stderr_path" "$tmp"
+    [[ -n "$start_interval" ]] && plutil -insert StartInterval -integer "$start_interval" "$tmp"
+
+    if [[ ${#env_vars[@]} -gt 0 ]]; then
+      plutil -insert EnvironmentVariables -dictionary "$tmp"
+      for kv in "${env_vars[@]}"; do
+        [[ "$kv" == *"="* ]] || die "环境变量格式错误（应为 KEY=VALUE）: $kv"
+        k="${kv%%=*}"
+        v="${kv#*=}"
+        plutil -insert "EnvironmentVariables.$k" -string "$v" "$tmp"
+      done
+    fi
+
+    if [[ ${#calendars[@]} -gt 0 ]]; then
+      plutil -insert StartCalendarInterval -array "$tmp"
+      cidx=0
+      for spec in "${calendars[@]}"; do
+        plutil -insert "StartCalendarInterval.$cidx" -dictionary "$tmp"
+        IFS=' ' read -ra pairs <<< "$spec"
+        for pair in "${pairs[@]}"; do
+          k="${pair%%=*}"
+          v="${pair#*=}"
+          [[ "$v" =~ ^[0-9]+$ ]] || die "StartCalendarInterval 的键值必须是数字: $pair"
+          plutil -insert "StartCalendarInterval.$cidx.$k" -integer "$v" "$tmp"
+        done
+        cidx=$((cidx + 1))
+      done
+    fi
+
+    # 校验
+    if ! plutil -lint "$tmp" >/dev/null 2>&1; then
+      cat "$tmp" >&2
+      die "生成的 plist 校验失败"
+    fi
+
+    # 原子写入
+    if $is_system; then
+      sudo mkdir -p "$target_dir"
+      sudo mv "$tmp" "$target"
+      sudo chown root:wheel "$target"
+      sudo chmod 644 "$target"
+    else
+      mkdir -p "$target_dir"
+      mv "$tmp" "$target"
+    fi
+    trap - EXIT
+
+    echo "✓ 已创建: $target"
+
+    if $auto_on; then
+      "$0" on "$label" || echo "警告: 自动启动失败，请手动执行: svc on $label" >&2
+    else
+      echo "提示: 用 'svc on $label' 启动服务"
+    fi
+    ;;
+
+  edit)
+    target_label="${2:-}"
+    [[ -n "$target_label" ]] || { usage; exit 1; }
+    plist=$(resolve_plist "$target_label")
+    label=$(label_of "$plist")
+    shift 2
+
+    sets=()
+    unsets=()
+    no_editor=false
+    auto_restart=false
+
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --set)     sets+=("$2"); shift 2 ;;
+        --unset)   unsets+=("$2"); shift 2 ;;
+        --no-edit) no_editor=true; shift ;;
+        --restart) auto_restart=true; shift ;;
+        --)        shift; break ;;
+        -*)        die "未知选项: $1" ;;
+        *)         die "多余的参数: $1" ;;
+      esac
+    done
+
+    if $no_editor && [[ ${#sets[@]} -eq 0 ]] && [[ ${#unsets[@]} -eq 0 ]]; then
+      die "--no-edit 需要配合 --set 或 --unset 使用"
+    fi
+
+    use_sudo=false
+    case "$plist" in
+      */LaunchDaemons/*) use_sudo=true ;;
+    esac
+
+    # 备份
+    backup="$(dirname "$plist")/.$(basename "$plist").svc.bak"
+    if $use_sudo; then
+      sudo cp "$plist" "$backup"
+    else
+      cp "$plist" "$backup"
+    fi
+
+    # 应用 --set
+    if [[ ${#sets[@]} -gt 0 ]]; then
+      for kv in "${sets[@]}"; do
+        [[ "$kv" == *"="* ]] || die "--set 格式错误（应为 KEY=VALUE）: $kv"
+        k="${kv%%=*}"
+        v="${kv#*=}"
+        plist_set_key "$plist" "$k" "$v" "$use_sudo"
+      done
+    fi
+
+    # 应用 --unset
+    if [[ ${#unsets[@]} -gt 0 ]]; then
+      for k in "${unsets[@]}"; do
+        if $use_sudo; then
+          sudo plutil -remove "$k" "$plist" 2>/dev/null || true
+        else
+          plutil -remove "$k" "$plist" 2>/dev/null || true
+        fi
+      done
+    fi
+
+    # 编辑器
+    if ! $no_editor; then
+      if $use_sudo; then
+        sudoedit "$plist" || die "编辑器退出异常"
+      else
+        "${EDITOR:-vi}" "$plist" || die "编辑器退出异常"
+      fi
+    fi
+
+    # 校验，失败恢复
+    if ! plutil -lint "$plist" >/dev/null 2>&1; then
+      if $use_sudo; then
+        sudo mv "$backup" "$plist"
+      else
+        mv "$backup" "$plist"
+      fi
+      die "plist 校验失败，已恢复备份"
+    fi
+
+    if $use_sudo; then
+      sudo rm -f "$backup"
+    else
+      rm -f "$backup"
+    fi
+
+    echo "✓ 已更新: $plist"
+
+    if $auto_restart; then
+      "$0" restart "$label" || true
+    else
+      echo "提示: 用 'svc restart $label' 使修改生效"
+    fi
+    ;;
+
+  *)
+    usage
+    ;;
+esac
